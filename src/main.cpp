@@ -155,6 +155,93 @@ void requestQuit(int) {
   const char byte = 0;
   [[maybe_unused]] const ssize_t written = write(signalPipe[1], &byte, 1);
 }
+
+bool isWaylandSocketName(const QString &name) {
+  return name.startsWith(QLatin1String("wayland-")) &&
+         !name.endsWith(QLatin1String(".lock"));
+}
+
+bool hasWaylandSocket(const QString &runtimeDir) {
+  const QDir dir(runtimeDir);
+  for (const QString &name :
+       {QStringLiteral("wayland-0"), QStringLiteral("wayland-1"),
+        QStringLiteral("wayland-2"), QStringLiteral("wayland-3")}) {
+    if (QFile::exists(runtimeDir + QLatin1Char('/') + name))
+      return true;
+  }
+  for (const QString &entry : dir.entryList(QDir::System | QDir::Files)) {
+    if (isWaylandSocketName(entry))
+      return true;
+  }
+  return false;
+}
+
+// Launching from outside the compositor session (SSH, systemd user units)
+// leaves Wayland/Hyprland variables unset. Qt then falls back to xcb, which
+// kan-linux does not ship, and CaptureController refuses to start. Adopt the
+// running session the same way start-omarchy-session does.
+void adoptWaylandSession() {
+  QString runtimeDir = QFile::decodeName(qgetenv("XDG_RUNTIME_DIR"));
+  if (runtimeDir.isEmpty() || !hasWaylandSocket(runtimeDir)) {
+    runtimeDir.clear();
+    const auto users =
+        QDir(QStringLiteral("/run/user"))
+            .entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &user : users) {
+      const QString candidate = QStringLiteral("/run/user/") + user;
+      if (hasWaylandSocket(candidate)) {
+        runtimeDir = candidate;
+        break;
+      }
+    }
+    if (runtimeDir.isEmpty())
+      return;
+    qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runtimeDir));
+  }
+
+  QString waylandDisplay = QFile::decodeName(qgetenv("WAYLAND_DISPLAY"));
+  if (waylandDisplay.isEmpty() ||
+      !QFile::exists(runtimeDir + QLatin1Char('/') + waylandDisplay)) {
+    waylandDisplay.clear();
+    for (const QString &name :
+         {QStringLiteral("wayland-0"), QStringLiteral("wayland-1"),
+          QStringLiteral("wayland-2"), QStringLiteral("wayland-3")}) {
+      if (QFile::exists(runtimeDir + QLatin1Char('/') + name)) {
+        waylandDisplay = name;
+        break;
+      }
+    }
+    if (waylandDisplay.isEmpty()) {
+      const auto entries =
+          QDir(runtimeDir).entryList(QDir::System | QDir::Files);
+      for (const QString &entry : entries) {
+        if (isWaylandSocketName(entry)) {
+          waylandDisplay = entry;
+          break;
+        }
+      }
+    }
+    if (waylandDisplay.isEmpty())
+      return;
+    qputenv("WAYLAND_DISPLAY", QFile::encodeName(waylandDisplay));
+  }
+
+  if (qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE")) {
+    const auto instances =
+        QDir(runtimeDir + QStringLiteral("/hypr"))
+            .entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    if (!instances.isEmpty())
+      qputenv("HYPRLAND_INSTANCE_SIGNATURE",
+              QFile::encodeName(instances.first()));
+  }
+
+  // SSH sessions report tty; startCapture keys off wayland specifically.
+  qputenv("XDG_SESSION_TYPE", "wayland");
+  // Only fill the default platform: a desktop session already sets
+  // "wayland;xcb" and must not be overridden.
+  if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
+    qputenv("QT_QPA_PLATFORM", "wayland");
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -163,6 +250,8 @@ int main(int argc, char **argv) {
   // process with pinned images also listens until its last pin is closed.
   if (argc == 1 && forwardCaptureRequest(daemonSocketPath()))
     return 0;
+  // Must run before QGuiApplication picks a platform plugin (xcb without this).
+  adoptWaylandSession();
   QGuiApplication app(argc, argv);
   app.setQuitOnLastWindowClosed(false);
   app.setApplicationName(QStringLiteral("omarchy-screenshot"));
